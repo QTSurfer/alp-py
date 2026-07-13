@@ -12,6 +12,12 @@ import numpy as np
 _GROUP_SIZE = 32
 _MASK64 = (1 << 64) - 1
 
+# The group fast-path in unpack() reads a fixed 8-byte window per value. A
+# value only fits entirely within that window for every possible bit_offset
+# (0..7) when bit_offset + bit_width <= 64, i.e. bit_width <= 56. Wider
+# widths must go through the byte-accurate remainder loop instead.
+_MAX_FAST_BITWIDTH = 56
+
 
 def find_frame(values: np.ndarray, count: int) -> int:
     """Return the minimum integer in ``values[:count]`` (Frame Of Reference base)."""
@@ -24,8 +30,12 @@ def compute_bit_width(values: np.ndarray, count: int, frame: int) -> int:
     """Bits needed to represent ``max(values) - frame`` (0 if all values are equal)."""
     if count == 0:
         return 0
-    deltas = np.asarray(values[:count], dtype=np.int64) - np.int64(frame)
-    max_delta = int(deltas.max())
+    # Compute the magnitude in Python's unbounded int space rather than
+    # signed int64: when the frame-to-max span exceeds 2**63-1, a signed
+    # int64 subtraction/max wraps negative and silently under-sizes the
+    # bit width (write loss in pack()). frame is the array minimum, so
+    # every delta is non-negative in true (unbounded) integer space.
+    max_delta = max(int(v) - frame for v in values[:count])
     if max_delta == 0:
         return 0
     return max_delta.bit_length()
@@ -66,8 +76,10 @@ def unpack(packed: bytes, count: int, frame: int, bit_width: int) -> np.ndarray:
         return out
 
     mask = _MASK64 if bit_width == 64 else (1 << bit_width) - 1
-    full_groups = count // _GROUP_SIZE
-    remainder = count % _GROUP_SIZE
+    # The group fast path is only byte-accurate up to _MAX_FAST_BITWIDTH;
+    # wider widths fall through entirely to the remainder loop below.
+    full_groups = (count // _GROUP_SIZE) if bit_width <= _MAX_FAST_BITWIDTH else 0
+    remainder = count - full_groups * _GROUP_SIZE
 
     bit_pos = 0
     out_idx = 0
